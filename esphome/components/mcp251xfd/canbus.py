@@ -32,7 +32,11 @@ MCP_MODE = CanMode.options(
 )
 
 # Retransmission attempts configuration, using the datasheet's mode names. The C++ enum holds
-# the CiFIFOCONm TXAT values.
+# the CiFIFOCONm TXAT values, and the controller offers only these three settings.
+# UNLIMITED (the default) is the usual CAN FD behaviour: retry until the frame is
+# acknowledged or the node goes bus-off. DISABLED and THREE_ATTEMPTS are opt-ins for
+# bounded latency: a frame that exhausts its attempts is dropped instead of blocking
+# the frames queued behind it, which suits cyclic data where the next sample supersedes.
 RETRANSMISSION_ATTEMPTS = RetransmissionAttempts.options(
     "UNLIMITED", "DISABLED", "THREE_ATTEMPTS", prefix="RETRANSMISSION_ATTEMPTS_"
 )

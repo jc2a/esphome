@@ -66,7 +66,8 @@ class MCP251XFD : public canbus::Canbus,
   void write_byte_(uint16_t address, uint8_t value);
   bool validate_fifo_address_(uint32_t offset, uint32_t start, uint32_t depth, uint16_t &address);
   // Bounded retransmissions use one mailbox per frame, so a stalled frame can be
-  // FRESET without discarding the other queued frames; unlimited keeps one FIFO.
+  // FRESET without discarding the other queued frames; unlimited keeps one FIFO,
+  // where a stalled head would block the frames behind it.
   bool mailboxes_() const {
     return this->retransmission_attempts_ != RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_UNLIMITED;
   }

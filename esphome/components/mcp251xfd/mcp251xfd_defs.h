@@ -22,7 +22,8 @@ enum class CanMode : uint8_t {
 // CiFIFOCONm TXAT[1:0] values, using the datasheet's mode names. DISABLED (0) is "disable
 // retransmission attempts": the frame is tried once and TXATIF is set if it fails. THREE_ATTEMPTS
 // (1) allows three transmission attempts, UNLIMITED (2) retries until the frame is sent
-// (TXAT 11 is also unlimited).
+// (TXAT 11 is also unlimited). These are the only settings the controller encodes
+// (datasheet section 4.9); UNLIMITED is the default, with the bounded settings as opt-ins.
 enum class RetransmissionAttempts : uint8_t {
   RETRANSMISSION_ATTEMPTS_DISABLED = 0,
   RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS = 1,

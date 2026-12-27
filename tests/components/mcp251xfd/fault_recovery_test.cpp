@@ -190,7 +190,7 @@ TEST(MCP251XFDRecovery, ChipResetReconfiguresWithoutReregisteringSpi) {
   EXPECT_EQ(spi.mode(), CanMode::CAN_MODE_NORMAL);
   EXPECT_EQ(spi.writes_to(REG_CON), 1u);
   EXPECT_EQ(spi.writes_to(REG_FLTCON), 1u);
-  EXPECT_EQ(spi.registers[REG_FLTCON], FILTER_ENABLE_RX_FIFO);
+  EXPECT_EQ(spi.registers[REG_FLTCON], FILTER_ENABLE | FIRST_RX_FIFO);
   EXPECT_EQ(controller.spi_setups, 0u);
   EXPECT_EQ(controller.spi_teardowns, 0u);
 

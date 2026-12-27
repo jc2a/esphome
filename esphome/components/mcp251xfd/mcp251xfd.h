@@ -65,6 +65,14 @@ class MCP251XFD : public canbus::Canbus,
   void write_register_(uint16_t address, uint32_t value);
   void write_byte_(uint16_t address, uint8_t value);
   bool validate_fifo_address_(uint32_t offset, uint32_t start, uint32_t depth, uint16_t &address);
+  // Bounded retransmissions use one mailbox per frame, so a stalled frame can be
+  // FRESET without discarding the other queued frames; unlimited keeps one FIFO.
+  bool mailboxes_() const {
+    return this->retransmission_attempts_ != RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_UNLIMITED;
+  }
+  uint8_t rx_fifo_() const { return this->mailboxes_() ? FIRST_TX_FIFO + TX_FIFO_DEPTH : FIRST_RX_FIFO; }
+  canbus::Error send_mailbox_(uint8_t *transfer, size_t length);
+  void recover_mailboxes_();
   bool classic_() const {
 #ifndef USE_CANBUS_FD
     // Only CLASSIC buses leave CAN FD off

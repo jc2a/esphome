@@ -66,21 +66,32 @@ bool MCP251XFD::configure_() {
   // Enable the local overflow summary for polling; only RX-not-empty is enabled on the INT pin.
   const uint32_t payload_size = this->classic_() ? FIFO_PAYLOAD_8 : FIFO_PAYLOAD_64;
 
-  // The TX FIFO's TXAT[1:0] limits retransmissions; its value already fits the field.
-  this->write_register_(REG_TX_FIFO_CON,
-                        payload_size | ((TX_FIFO_DEPTH - 1) << 24) | FIFO_TX_ENABLE |
-                            (static_cast<uint32_t>(this->retransmission_attempts_) << FIFO_TXAT_SHIFT));
+  // TXAT[1:0] already fits the field. A mailbox takes one frame, so its FifoSize is 0 and
+  // the RAM layout is unchanged: eight TX slots, then the RX FIFO.
+  const uint32_t txat = static_cast<uint32_t>(this->retransmission_attempts_) << FIFO_TXAT_SHIFT;
+  if (this->mailboxes_()) {
+    // A lower TxPriority is transmitted first, and send_message() fills the lowest free
+    // mailbox first, so pending frames go out in send order as far as the hardware allows.
+    for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
+      this->write_register_(fifo_con_address(fifo),
+                            payload_size | FIFO_TX_ENABLE | txat |
+                                (static_cast<uint32_t>(fifo - FIRST_TX_FIFO) << FIFO_TX_PRIORITY_SHIFT));
+    }
+  } else {
+    this->write_register_(REG_TX_FIFO_CON, payload_size | ((TX_FIFO_DEPTH - 1) << 24) | FIFO_TX_ENABLE | txat);
+  }
 
-  this->write_register_(REG_RX_FIFO_CON, payload_size | ((this->rx_fifo_depth_() - 1) << 24) | FIFO_RX_OVERFLOW_ENABLE |
-                                             (this->interrupt_pin_ != nullptr ? FIFO_RX_NOT_EMPTY_ENABLE : 0));
+  this->write_register_(fifo_con_address(this->rx_fifo_()),
+                        payload_size | ((this->rx_fifo_depth_() - 1) << 24) | FIFO_RX_OVERFLOW_ENABLE |
+                            (this->interrupt_pin_ != nullptr ? FIFO_RX_NOT_EMPTY_ENABLE : 0));
 
-  // Filter 0 accepts both standard and extended IDs and routes them to FIFO 2.
+  // Filter 0 accepts both standard and extended IDs and routes them to the RX FIFO.
   const std::array<uint8_t, 8> zeros{};
   this->write_registers_(REG_FLTOBJ0, zeros.data(), zeros.size());
-  this->write_byte_(REG_FLTCON, FILTER_ENABLE_RX_FIFO);
+  this->write_byte_(REG_FLTCON, FILTER_ENABLE | this->rx_fifo_());
 
   if (!this->set_mode_(this->mcp_mode_) || !this->wait_for_register_(REG_TX_FIFO_CON + 1, FIFO_RESET, 0) ||
-      !this->wait_for_register_(REG_RX_FIFO_CON + 1, FIFO_RESET, 0)) {
+      !this->wait_for_register_(fifo_con_address(this->rx_fifo_()) + 1, FIFO_RESET, 0)) {
     // Back to Configuration, so a later mode check sees the reset and retries all of the setup
     this->set_mode_(CanMode::CAN_MODE_CONFIGURATION);
     return false;
@@ -293,16 +304,6 @@ canbus::Error MCP251XFD::send_message(canbus::CanFrame *frame) {
   if (frame->can_data_length_code > MESSAGE_DLC_MASK)
     return canbus::ERROR_FAILTX;
 
-  std::array<uint8_t, 8> fifo;
-  if (!this->read_registers_(REG_TX_FIFO_STA, fifo.data(), fifo.size()))
-    return canbus::ERROR_FAILTX;
-  if ((fifo[0] & FIFO_NOT_FULL_NOT_EMPTY) == 0)
-    return canbus::ERROR_ALLTXBUSY;
-
-  uint16_t address;
-  if (!this->validate_fifo_address_(encode_value_le<uint32_t>(fifo.data() + 4), 0, TX_FIFO_DEPTH, address))
-    return canbus::ERROR_FAILTX;
-
   // The object follows the two write command bytes, so it goes out without a copy.
   std::array<uint8_t, 2 + MAX_MESSAGE_SIZE> transfer;
   const uint32_t id =
@@ -320,9 +321,54 @@ canbus::Error MCP251XFD::send_message(canbus::CanFrame *frame) {
   const size_t padded_length = (payload_length + 3) & ~size_t{3};
   std::memcpy(payload, frame->data, payload_length);
   std::fill(payload + payload_length, payload + padded_length, 0);
-  this->write_transfer_(address, transfer.data(), MESSAGE_HEADER_SIZE + padded_length);
+  const size_t length = MESSAGE_HEADER_SIZE + padded_length;
+
+  if (this->mailboxes_())
+    return this->send_mailbox_(transfer.data(), length);
+
+  std::array<uint8_t, 8> fifo;
+  if (!this->read_registers_(REG_TX_FIFO_STA, fifo.data(), fifo.size()))
+    return canbus::ERROR_FAILTX;
+  if ((fifo[0] & FIFO_NOT_FULL_NOT_EMPTY) == 0)
+    return canbus::ERROR_ALLTXBUSY;
+
+  uint16_t address;
+  if (!this->validate_fifo_address_(encode_value_le<uint32_t>(fifo.data() + 4), 0, TX_FIFO_DEPTH, address))
+    return canbus::ERROR_FAILTX;
+  this->write_transfer_(address, transfer.data(), length);
   this->write_byte_(REG_TX_FIFO_CON + 1, FIFO_INCREMENT | FIFO_TX_REQUEST);
   return canbus::ERROR_OK;
+}
+
+canbus::Error MCP251XFD::send_mailbox_(uint8_t *transfer, size_t length) {
+  // A depth-1 mailbox always holds its frame at its own slot, and the lowest free
+  // mailbox is filled first, which is also the highest-priority one.
+  for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
+    uint8_t status;
+    if (!this->read_registers_(fifo_sta_address(fifo), &status, 1))
+      return canbus::ERROR_FAILTX;
+    if ((status & FIFO_NOT_FULL_NOT_EMPTY) == 0)
+      continue;
+    this->write_transfer_(static_cast<uint16_t>(RAM_START + (fifo - FIRST_TX_FIFO) * this->message_size_()), transfer,
+                          length);
+    this->write_byte_(fifo_con_address(fifo) + 1, FIFO_INCREMENT | FIFO_TX_REQUEST);
+    return canbus::ERROR_OK;
+  }
+  return canbus::ERROR_ALLTXBUSY;
+}
+
+void MCP251XFD::recover_mailboxes_() {
+  for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
+    uint8_t status;
+    if (!this->read_registers_(fifo_sta_address(fifo), &status, 1) || !(status & FIFO_TXATIF))
+      continue;
+    // TXREQ is already clear after exhaustion; writing FRESET alone also leaves it
+    // and UINC clear, and drops only this mailbox's frame.
+    this->write_byte_(fifo_con_address(fifo) + 1, FIFO_RESET);
+    if (this->wait_for_register_(fifo_con_address(fifo) + 1, FIFO_RESET, 0))
+      this->write_byte_(fifo_sta_address(fifo), static_cast<uint8_t>(~FIFO_TXATIF));
+    // On a failed wait, leave TXATIF set so the next poll retries.
+  }
 }
 
 canbus::Error MCP251XFD::read_message(canbus::CanFrame *frame) {
@@ -330,7 +376,7 @@ canbus::Error MCP251XFD::read_message(canbus::CanFrame *frame) {
   if (this->interrupt_pin_ != nullptr && this->interrupt_pin_->digital_read())
     return canbus::ERROR_NOMSG;
   std::array<uint8_t, 8> fifo;
-  if (!this->read_registers_(REG_RX_FIFO_STA, fifo.data(), fifo.size()))
+  if (!this->read_registers_(fifo_sta_address(this->rx_fifo_()), fifo.data(), fifo.size()))
     return canbus::ERROR_FAIL;
   if ((fifo[0] & FIFO_NOT_FULL_NOT_EMPTY) == 0)
     return canbus::ERROR_NOMSG;
@@ -354,7 +400,7 @@ canbus::Error MCP251XFD::read_message(canbus::CanFrame *frame) {
                              length - canbus::CAN_MAX_DATA_LENGTH))
     return canbus::ERROR_FAIL;
 #endif
-  this->write_byte_(REG_RX_FIFO_CON + 1, FIFO_INCREMENT);
+  this->write_byte_(fifo_con_address(this->rx_fifo_()) + 1, FIFO_INCREMENT);
   if (fd && this->classic_())
     return canbus::ERROR_FAIL;
 
@@ -434,8 +480,8 @@ canbus::CanEventFlags MCP251XFD::get_events() {
 
   if (controller_flags & INT_RX_OVERFLOW) {
     uint8_t fifo_status;
-    if (this->read_registers_(REG_RX_FIFO_STA, &fifo_status, 1) && (fifo_status & FIFO_RX_OVERFLOW))
-      this->write_byte_(REG_RX_FIFO_STA, static_cast<uint8_t>(~FIFO_RX_OVERFLOW));
+    if (this->read_registers_(fifo_sta_address(this->rx_fifo_()), &fifo_status, 1) && (fifo_status & FIFO_RX_OVERFLOW))
+      this->write_byte_(fifo_sta_address(this->rx_fifo_()), static_cast<uint8_t>(~FIFO_RX_OVERFLOW));
     events |= canbus::CAN_EVENT_RX_QUEUE_FULL;
     this->rx_overrun_count_++;
   }
@@ -443,9 +489,13 @@ canbus::CanEventFlags MCP251XFD::get_events() {
     this->bus_error_count_++;
 
   if (controller_flags & INT_TXATIF) {
-    uint8_t fifo_status;
-    if (this->read_registers_(REG_TX_FIFO_STA, &fifo_status, 1) && (fifo_status & FIFO_TXATIF))
-      this->write_byte_(REG_TX_FIFO_STA, static_cast<uint8_t>(~FIFO_TXATIF));
+    if (this->mailboxes_()) {
+      this->recover_mailboxes_();
+    } else {
+      uint8_t fifo_status;
+      if (this->read_registers_(REG_TX_FIFO_STA, &fifo_status, 1) && (fifo_status & FIFO_TXATIF))
+        this->write_byte_(REG_TX_FIFO_STA, static_cast<uint8_t>(~FIFO_TXATIF));
+    }
     events |= canbus::CAN_EVENT_TX_ATTEMPTS_EXHAUSTED;
   }
 

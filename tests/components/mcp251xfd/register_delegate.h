@@ -64,10 +64,15 @@ class RegisterDelegate : public spi::SPIDelegate {
     uint16_t crc = spi_crc(data, 3);
     std::copy_n(this->registers.data() + address, data_length, data + 3);
     if (address == REG_INT && data_length >= 2) {
-      if (this->registers[REG_RX_FIFO_STA] & FIFO_RX_OVERFLOW)
+      // The RX FIFO is FIFO 2 with unlimited retransmissions, FIFO 9 with mailboxes.
+      if ((this->registers[fifo_sta_address(FIRST_RX_FIFO)] | this->registers[fifo_sta_address(9)]) & FIFO_RX_OVERFLOW)
         data[4] |= INT_RX_OVERFLOW;
-      if (this->registers[REG_TX_FIFO_STA] & FIFO_TXATIF)
-        data[4] |= INT_TXATIF;
+      for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
+        if (this->registers[fifo_sta_address(fifo)] & FIFO_TXATIF) {
+          data[4] |= INT_TXATIF;
+          break;
+        }
+      }
     }
     crc = spi_crc(data + 3, data_length, crc);
     if (address == this->corrupt_address && this->corrupt_reads > 0) {
@@ -91,11 +96,18 @@ class RegisterDelegate : public spi::SPIDelegate {
     this->writes.push_back({address, {data + 2, data + length}});
     for (size_t i = 2; i < length; i++) {
       const uint16_t reg = address + i - 2;
-      if (reg == REG_INT || reg == REG_INT + 1 || reg == REG_RX_FIFO_STA || reg == REG_TX_FIFO_STA) {
+      // CiINT flags and every CiFIFOSTA flag are write-zero-to-clear.
+      const bool fifo_sta = reg >= fifo_sta_address(1) && reg <= fifo_sta_address(31) &&
+                            ((reg - fifo_sta_address(1)) % FIFO_BLOCK_SIZE) == 0;
+      if (reg == REG_INT || reg == REG_INT + 1 || fifo_sta) {
         this->registers[reg] &= data[i];
       } else {
         this->registers[reg] = data[i];
       }
+      // FRESET self-clears once the FIFO has been reset.
+      if (reg >= fifo_con_address(1) + 1 && reg <= fifo_con_address(31) + 1 &&
+          ((reg - fifo_con_address(1)) % FIFO_BLOCK_SIZE) == 1 && (data[i] & FIFO_RESET))
+        this->registers[reg] &= static_cast<uint8_t>(~FIFO_RESET);
       if (reg == REG_CON + 3)
         this->request_mode(static_cast<CanMode>(data[i] & CON_MODE_MASK));
       // The PLL locks at once
@@ -137,10 +149,11 @@ class RegisterDelegate : public spi::SPIDelegate {
   }
   void set_error_flags(uint8_t flags) { this->registers[REG_TREC + 2] = flags; }
 
-  // Puts a message at the RX FIFO head; payload byte i holds i + 1.
-  void queue_rx_message(uint32_t offset, uint8_t flags, size_t payload_length) {
-    this->registers[REG_RX_FIFO_STA] = FIFO_NOT_FULL_NOT_EMPTY;
-    put_le32(this->registers.data() + REG_RX_FIFO_STA + 4, offset);
+  // Puts a message at the RX FIFO head; payload byte i holds i + 1. The status register
+  // defaults to FIFO 2 (unlimited retransmissions); pass FIFO 9 for mailbox mode.
+  void queue_rx_message(uint32_t offset, uint8_t flags, size_t payload_length, uint16_t sta = REG_RX_FIFO_STA) {
+    this->registers[sta] = FIFO_NOT_FULL_NOT_EMPTY;
+    put_le32(this->registers.data() + sta + 4, offset);
     uint8_t *message = this->registers.data() + RAM_START + offset;
     put_le32(message, 0x123);
     message[4] = flags;

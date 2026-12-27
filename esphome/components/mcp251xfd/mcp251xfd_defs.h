@@ -37,11 +37,22 @@ static constexpr uint16_t REG_CON = 0x000;
 static constexpr uint16_t REG_NBTCFG = 0x004;
 static constexpr uint16_t REG_INT = 0x01C;
 static constexpr uint16_t REG_TREC = 0x034;
-// FIFO 1 transmits. FIFO 2 receives. TXQ and TEF are disabled.
-static constexpr uint16_t REG_TX_FIFO_CON = 0x05C;
-static constexpr uint16_t REG_TX_FIFO_STA = 0x060;
-static constexpr uint16_t REG_RX_FIFO_CON = 0x068;
-static constexpr uint16_t REG_RX_FIFO_STA = 0x06C;
+// FIFO blocks are 12 bytes: CiFIFOCONm, CiFIFOSTAm, CiFIFOUA. FIFO m sits at
+// FIFO_CON_BASE + 12*m; FIFO 0 is the TXQ, which stays disabled, as does TEF.
+static constexpr uint16_t FIFO_CON_BASE = 0x050;
+static constexpr uint16_t FIFO_BLOCK_SIZE = 12;
+static constexpr uint8_t FIRST_TX_FIFO = 1;
+static constexpr uint8_t FIRST_RX_FIFO = 2;
+inline constexpr uint16_t fifo_con_address(uint8_t fifo) {
+  return static_cast<uint16_t>(FIFO_CON_BASE + FIFO_BLOCK_SIZE * fifo);
+}
+inline constexpr uint16_t fifo_sta_address(uint8_t fifo) { return static_cast<uint16_t>(fifo_con_address(fifo) + 4); }
+// With unlimited retransmissions FIFO 1 transmits (depth 8) and FIFO 2 receives.
+// Bounded retransmissions use FIFOs 1-8 as single-frame mailboxes and FIFO 9 receives.
+static constexpr uint16_t REG_TX_FIFO_CON = fifo_con_address(FIRST_TX_FIFO);
+static constexpr uint16_t REG_TX_FIFO_STA = fifo_sta_address(FIRST_TX_FIFO);
+static constexpr uint16_t REG_RX_FIFO_CON = fifo_con_address(FIRST_RX_FIFO);
+static constexpr uint16_t REG_RX_FIFO_STA = fifo_sta_address(FIRST_RX_FIFO);
 static constexpr uint16_t REG_FLTCON = 0x1D0;
 static constexpr uint16_t REG_FLTOBJ0 = 0x1F0;
 static constexpr uint16_t REG_OSC = 0xE00;
@@ -78,6 +89,7 @@ static constexpr uint8_t INT_RX_ENABLE = 1U << 1;        // RXIE in byte 2 of IN
 static constexpr uint32_t FIFO_PAYLOAD_8 = 0;
 static constexpr uint32_t FIFO_PAYLOAD_64 = 7UL << 29;
 static constexpr uint32_t FIFO_TX_ENABLE = 1UL << 7;
+static constexpr uint32_t FIFO_TX_PRIORITY_SHIFT = 16;  // TxPriority[4:0] in FIFOCON.
 static constexpr uint8_t FIFO_RX_NOT_EMPTY_ENABLE = 1U << 0;
 static constexpr uint8_t FIFO_RX_OVERFLOW_ENABLE = 1U << 3;
 static constexpr uint8_t FIFO_NOT_FULL_NOT_EMPTY = 1U << 0;
@@ -87,7 +99,7 @@ static constexpr uint8_t FIFO_TXAT_SHIFT = 21;      // TXAT[1:0] in FIFOCON.
 static constexpr uint8_t FIFO_INCREMENT = 1U << 0;  // Byte 1 of FIFOCON.
 static constexpr uint8_t FIFO_TX_REQUEST = 1U << 1;
 static constexpr uint8_t FIFO_RESET = 1U << 2;
-static constexpr uint8_t FILTER_ENABLE_RX_FIFO = 0x80 | 2;
+static constexpr uint8_t FILTER_ENABLE = 1U << 7;  // FLTCON bit 7; bits 4:0 hold the RX FIFO number.
 static constexpr uint8_t OSC_PLL_ENABLE = 1U << 0;
 static constexpr uint8_t OSC_CLKODIV_10 = 3U << 5;  // Reset value: CLKO is SYSCLK / 10.
 static constexpr uint8_t OSC_PLL_READY = 1U << 0;   // Byte 1 of OSC.

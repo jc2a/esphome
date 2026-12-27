@@ -64,7 +64,8 @@ TEST(MCP251XFDTransmissions, WritesTxatAndRtxatForEachAttemptsSetting) {
         EXPECT_EQ((word >> FIFO_TXAT_SHIFT) & 0x3U, test.txat);
         EXPECT_EQ((word >> 24) & 0x1FU, 0U);
         EXPECT_NE(word & FIFO_TX_ENABLE, 0U);
-        EXPECT_EQ((word >> FIFO_TX_PRIORITY_SHIFT) & 0x1FU, static_cast<uint32_t>(fifo - FIRST_TX_FIFO));
+        EXPECT_EQ((word >> FIFO_TX_PRIORITY_SHIFT) & 0x1FU,
+                  static_cast<uint32_t>(TX_FIFO_DEPTH - 1 - (fifo - FIRST_TX_FIFO)));
       }
       EXPECT_EQ((fifo_con_word(spi, 9) >> 24) & 0x1FU, CLASSIC_RX_FIFO_DEPTH - 1);
       EXPECT_EQ(spi.registers[REG_FLTCON], FILTER_ENABLE | 9);
@@ -119,38 +120,163 @@ TEST(MCP251XFDTransmissions, FailedTxStatusReadLeavesAttemptsExhaustedPendingFor
   EXPECT_FALSE(controller.status_has_warning());
 }
 
-TEST(MCP251XFDTransmissions, SendsToLowestFreeMailboxAndReportsBusyWhenAllFull) {
+TEST(MCP251XFDTransmissions, LoadsMailboxesInSendOrderAndReportsBusyWhenAllLoaded) {
   RegisterDelegate spi;
   TestMCP251XFD controller(&spi, CanMode::CAN_MODE_NORMAL, CanClock::CAN_CLOCK_40MHZ,
                            RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS);
-  for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++)
-    spi.registers[fifo_sta_address(fifo)] = FIFO_NOT_FULL_NOT_EMPTY;
 
+  // Only the first frame is released; later frames are loaded UINC-only until it completes.
   for (uint8_t value = 0; value < 3; value++) {
     canbus::CanFrame frame = make_frame(value);
     EXPECT_EQ(controller.send_message(&frame), canbus::ERROR_OK);
-    // The hardware marks a mailbox full until its frame is transmitted.
-    spi.registers[fifo_sta_address(FIRST_TX_FIFO + value)] = 0;
   }
   ASSERT_EQ(spi.writes.size(), 6u);
   for (uint8_t mailbox = 0; mailbox < 3; mailbox++) {
     EXPECT_EQ(spi.writes[2 * mailbox].address, static_cast<uint16_t>(RAM_START + mailbox * CLASSIC_MESSAGE_SIZE));
     EXPECT_EQ(spi.writes[2 * mailbox + 1].address, fifo_con_address(FIRST_TX_FIFO + mailbox) + 1);
-    EXPECT_EQ(spi.writes[2 * mailbox + 1].data, (std::vector<uint8_t>{FIFO_INCREMENT | FIFO_TX_REQUEST}));
+    EXPECT_EQ(spi.writes[2 * mailbox + 1].data,
+              (std::vector<uint8_t>{mailbox == 0 ? (FIFO_INCREMENT | FIFO_TX_REQUEST) : FIFO_INCREMENT}));
   }
 
-  // With the first mailbox busy, the next frame goes to the second.
-  for (uint8_t fifo = FIRST_TX_FIFO + 1; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++)
-    spi.registers[fifo_sta_address(fifo)] = FIFO_NOT_FULL_NOT_EMPTY;
+  // Hardware freeing FIFO 1 must not let a later frame jump the queue: allocation is by mask,
+  // not by scanning CiFIFOSTA.
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO)] = FIFO_NOT_FULL_NOT_EMPTY;
   canbus::CanFrame frame = make_frame(3);
   EXPECT_EQ(controller.send_message(&frame), canbus::ERROR_OK);
-  EXPECT_EQ(spi.writes.back().address, fifo_con_address(FIRST_TX_FIFO + 1) + 1);
+  EXPECT_EQ(spi.writes[spi.writes.size() - 2].address, static_cast<uint16_t>(RAM_START + 3 * CLASSIC_MESSAGE_SIZE));
+  EXPECT_EQ(spi.writes.back().data, (std::vector<uint8_t>{FIFO_INCREMENT}));
 
-  for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++)
-    spi.registers[fifo_sta_address(fifo)] = 0;
+  // Fill the remaining mailboxes; a ninth frame has nowhere to go.
+  for (uint8_t value = 4; value < TX_FIFO_DEPTH; value++) {
+    canbus::CanFrame next = make_frame(value);
+    EXPECT_EQ(controller.send_message(&next), canbus::ERROR_OK);
+  }
   const size_t writes_before = spi.writes.size();
   EXPECT_EQ(controller.send_message(&frame), canbus::ERROR_ALLTXBUSY);
   EXPECT_EQ(spi.writes.size(), writes_before);
+}
+
+TEST(MCP251XFDTransmissions, ReleasesNextMailboxOnlyAfterPreviousCompletes) {
+  RegisterDelegate spi;
+  TestMCP251XFD controller(&spi, CanMode::CAN_MODE_NORMAL, CanClock::CAN_CLOCK_40MHZ,
+                           RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS);
+  for (uint8_t value = 0; value < 2; value++) {
+    canbus::CanFrame frame = make_frame(value);
+    EXPECT_EQ(controller.send_message(&frame), canbus::ERROR_OK);
+  }
+  // FIFO 1 still full: the event poll does not release FIFO 2.
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO)] = 0;
+  size_t writes_before = spi.writes.size();
+  EXPECT_EQ(controller.poll(100), 0);
+  EXPECT_EQ(spi.writes.size(), writes_before);
+
+  // FIFO 1 not full again: release FIFO 2 with TXREQ only, no reload and no UINC.
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO)] = FIFO_NOT_FULL_NOT_EMPTY;
+  EXPECT_EQ(controller.poll(200), 0);
+  ASSERT_EQ(spi.writes.size(), writes_before + 1u);
+  EXPECT_EQ(spi.writes.back().address, fifo_con_address(FIRST_TX_FIFO + 1) + 1);
+  EXPECT_EQ(spi.writes.back().data, (std::vector<uint8_t>{FIFO_TX_REQUEST}));
+
+  // The freed FIFO 1 is the lowest free mailbox, so the next frame loads there, still gated.
+  canbus::CanFrame frame = make_frame(2);
+  EXPECT_EQ(controller.send_message(&frame), canbus::ERROR_OK);
+  EXPECT_EQ(spi.writes[spi.writes.size() - 2].address, static_cast<uint16_t>(RAM_START));
+  EXPECT_EQ(spi.writes.back().data, (std::vector<uint8_t>{FIFO_INCREMENT}));
+
+  // Once FIFO 2 completes, that gated frame in FIFO 1 is released.
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO + 1)] = FIFO_NOT_FULL_NOT_EMPTY;
+  EXPECT_EQ(controller.poll(300), 0);
+  EXPECT_EQ(spi.writes.back().address, fifo_con_address(FIRST_TX_FIFO) + 1);
+  EXPECT_EQ(spi.writes.back().data, (std::vector<uint8_t>{FIFO_TX_REQUEST}));
+}
+
+TEST(MCP251XFDTransmissions, ExhaustedActiveMailboxIsResetAndNextIsReleased) {
+  RegisterDelegate spi;
+  TestMCP251XFD controller(&spi, CanMode::CAN_MODE_NORMAL, CanClock::CAN_CLOCK_40MHZ,
+                           RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS);
+  for (uint8_t value = 0; value < 2; value++) {
+    canbus::CanFrame frame = make_frame(value);
+    EXPECT_EQ(controller.send_message(&frame), canbus::ERROR_OK);
+  }
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO)] = FIFO_TXATIF;
+
+  EXPECT_EQ(controller.poll(100), canbus::CAN_EVENT_TX_ATTEMPTS_EXHAUSTED);
+  ASSERT_EQ(spi.writes.size(), 7u);
+  EXPECT_EQ(spi.writes[4].address, fifo_con_address(FIRST_TX_FIFO) + 1);
+  EXPECT_EQ(spi.writes[4].data, (std::vector<uint8_t>{FIFO_RESET}));
+  EXPECT_EQ(spi.writes[5].address, fifo_sta_address(FIRST_TX_FIFO));
+  EXPECT_EQ(spi.writes[5].data, (std::vector<uint8_t>{static_cast<uint8_t>(~FIFO_TXATIF)}));
+  EXPECT_EQ(spi.writes[6].address, fifo_con_address(FIRST_TX_FIFO + 1) + 1);
+  EXPECT_EQ(spi.writes[6].data, (std::vector<uint8_t>{FIFO_TX_REQUEST}));
+  EXPECT_EQ(spi.registers[fifo_sta_address(FIRST_TX_FIFO)], 0);
+}
+
+TEST(MCP251XFDTransmissions, InterruptPinGatesMailboxAdvanceAndLoopReleases) {
+  RegisterDelegate spi;
+  TestMCP251XFD controller(&spi, CanMode::CAN_MODE_NORMAL, CanClock::CAN_CLOCK_40MHZ,
+                           RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS);
+  InternalGPIOPin pin;
+  controller.set_interrupt_pin(&pin);
+  spi.reset();
+  controller.poll(100);  // reconfigures the reset chip
+  EXPECT_EQ(spi.registers[REG_INT + 2], INT_RX_ENABLE | INT_TX_ENABLE);
+  EXPECT_EQ(spi.registers[REG_INT + 3], INT_TX_ATTEMPT_ENABLE);
+  for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++)
+    EXPECT_EQ(spi.registers[fifo_con_address(fifo)] & 0xFF, FIFO_TX_ENABLE);
+
+  // The first frame is released and arms its interrupts; the second stays gated and unarmed.
+  canbus::CanFrame first = make_frame(0);
+  ASSERT_EQ(controller.send_message(&first), canbus::ERROR_OK);
+  EXPECT_EQ(spi.writes[spi.writes.size() - 2].address, fifo_con_address(FIRST_TX_FIFO) + 1);
+  EXPECT_EQ(spi.writes[spi.writes.size() - 2].data, (std::vector<uint8_t>{FIFO_INCREMENT | FIFO_TX_REQUEST}));
+  EXPECT_EQ(spi.writes.back().address, fifo_con_address(FIRST_TX_FIFO));
+  EXPECT_EQ(spi.writes.back().data,
+            (std::vector<uint8_t>{FIFO_TX_ENABLE | FIFO_TX_NOT_FULL_ENABLE | FIFO_TX_ATTEMPT_ENABLE}));
+  canbus::CanFrame second = make_frame(1);
+  ASSERT_EQ(controller.send_message(&second), canbus::ERROR_OK);
+  EXPECT_EQ(spi.writes.back().data, (std::vector<uint8_t>{FIFO_INCREMENT}));
+  EXPECT_EQ(spi.registers[fifo_con_address(FIRST_TX_FIFO + 1)] & 0xFF, FIFO_TX_ENABLE);
+
+  // INT released (high): even with FIFO 1 transmitted, a send does no mailbox SPI work.
+  pin.set_inverted(true);
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO)] = FIFO_NOT_FULL_NOT_EMPTY;
+  const size_t before = spi.writes.size();
+  canbus::CanFrame third = make_frame(2);
+  EXPECT_EQ(controller.send_message(&third), canbus::ERROR_OK);
+  ASSERT_EQ(spi.writes.size(), before + 2u);
+  EXPECT_EQ(spi.writes.back().data, (std::vector<uint8_t>{FIFO_INCREMENT}));
+
+  // INT asserted (low): the next send releases FIFO 2 (TXREQ only, then re-arms it) and loads
+  // the new frame gated in the freed FIFO 1, behind FIFO 2.
+  pin.set_inverted(false);
+  const size_t gate_writes = spi.writes.size();
+  canbus::CanFrame fourth = make_frame(3);
+  EXPECT_EQ(controller.send_message(&fourth), canbus::ERROR_OK);
+  ASSERT_EQ(spi.writes.size(), gate_writes + 5u);
+  EXPECT_EQ(spi.writes[gate_writes].address, fifo_con_address(FIRST_TX_FIFO));
+  EXPECT_EQ(spi.writes[gate_writes].data, (std::vector<uint8_t>{FIFO_TX_ENABLE}));
+  EXPECT_EQ(spi.writes[gate_writes + 1].address, fifo_con_address(FIRST_TX_FIFO + 1) + 1);
+  EXPECT_EQ(spi.writes[gate_writes + 1].data, (std::vector<uint8_t>{FIFO_TX_REQUEST}));
+  EXPECT_EQ(spi.writes[gate_writes + 2].address, fifo_con_address(FIRST_TX_FIFO + 1));
+  EXPECT_EQ(spi.writes[gate_writes + 2].data,
+            (std::vector<uint8_t>{FIFO_TX_ENABLE | FIFO_TX_NOT_FULL_ENABLE | FIFO_TX_ATTEMPT_ENABLE}));
+  EXPECT_EQ(spi.writes[gate_writes + 3].address, static_cast<uint16_t>(RAM_START));
+  EXPECT_EQ(spi.writes[gate_writes + 4].data, (std::vector<uint8_t>{FIFO_INCREMENT}));
+
+  // loop() itself releases the next mailbox once INT asserts, without waiting for the event poll.
+  spi.registers[fifo_sta_address(FIRST_TX_FIFO + 1)] = FIFO_NOT_FULL_NOT_EMPTY;
+  const size_t loop_writes = spi.writes.size();
+  {
+    LoopBlockingGuard{nullptr, nullptr, 1000};
+    controller.loop();
+  }
+  bool released = false;
+  for (size_t i = loop_writes; i < spi.writes.size(); i++) {
+    if (spi.writes[i].address == fifo_con_address(FIRST_TX_FIFO) + 1 &&
+        spi.writes[i].data == std::vector<uint8_t>{FIFO_TX_REQUEST})
+      released = true;
+  }
+  EXPECT_TRUE(released);
 }
 
 TEST(MCP251XFDTransmissions, ResetsOnlyStalledMailboxOnTxAttemptsExhausted) {

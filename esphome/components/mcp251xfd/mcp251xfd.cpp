@@ -27,6 +27,10 @@ bool MCP251XFD::setup_internal() {
 }
 
 bool MCP251XFD::configure_() {
+  // Reset clears the FIFOs, so any gated frames are gone with them.
+  this->tx_pending_ = 0;
+  this->tx_active_ = 0;
+
   // A 4 MHz oscillator starts without the PLL. Keep SPI below 0.85 * SYSCLK / 2 until it locks.
   const uint32_t operating_data_rate = this->data_rate_;
   const bool slow_start = this->mcp_clock_ == CanClock::CAN_CLOCK_4MHZ && operating_data_rate > 1000000;
@@ -70,12 +74,15 @@ bool MCP251XFD::configure_() {
   // the RAM layout is unchanged: eight TX slots, then the RX FIFO.
   const uint32_t txat = static_cast<uint32_t>(this->retransmission_attempts_) << FIFO_TXAT_SHIFT;
   if (this->mailboxes_()) {
-    // A lower TxPriority is transmitted first, and send_message() fills the lowest free
-    // mailbox first, so pending frames go out in send order as far as the hardware allows.
+    // FIFO 1 gets the highest TXPRI (7) and each later mailbox one less, so hardware
+    // priority matches allocation order if more than one TXREQ is ever pending.
+    // (With equal priorities the datasheet transmits the highest-index FIFO first,
+    // which would reverse that order.)
     for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
-      this->write_register_(fifo_con_address(fifo),
-                            payload_size | FIFO_TX_ENABLE | txat |
-                                (static_cast<uint32_t>(fifo - FIRST_TX_FIFO) << FIFO_TX_PRIORITY_SHIFT));
+      this->write_register_(
+          fifo_con_address(fifo),
+          payload_size | FIFO_TX_ENABLE | txat |
+              (static_cast<uint32_t>(TX_FIFO_DEPTH - 1 - (fifo - FIRST_TX_FIFO)) << FIFO_TX_PRIORITY_SHIFT));
     }
   } else {
     this->write_register_(REG_TX_FIFO_CON, payload_size | ((TX_FIFO_DEPTH - 1) << 24) | FIFO_TX_ENABLE | txat);
@@ -99,7 +106,13 @@ bool MCP251XFD::configure_() {
 
   if (this->interrupt_pin_ != nullptr) {
     this->interrupt_pin_->setup();
-    this->write_byte_(REG_INT + 2, INT_RX_ENABLE);
+    // INT is shared with the RX path; only INT is assumed available (INT0/INT1 may not be
+    // wired). In mailbox mode the TX enables make completion and exhaustion assert INT
+    // too, but per-mailbox TFNRFNIE/TXATIE are armed only for the active mailbox
+    // (set_mailbox_interrupts_()).
+    this->write_byte_(REG_INT + 2, INT_RX_ENABLE | (this->mailboxes_() ? INT_TX_ENABLE : 0));
+    if (this->mailboxes_())
+      this->write_byte_(REG_INT + 3, INT_TX_ATTEMPT_ENABLE);
   }
 
   ESP_LOGV(TAG, "Setup complete");
@@ -323,8 +336,12 @@ canbus::Error MCP251XFD::send_message(canbus::CanFrame *frame) {
   std::fill(payload + payload_length, payload + padded_length, 0);
   const size_t length = MESSAGE_HEADER_SIZE + padded_length;
 
-  if (this->mailboxes_())
+  if (this->mailboxes_()) {
+    // A burst caller may have freed the active mailbox since the last loop tick; release
+    // the next frame before loading this one, but only if INT says there is something to do.
+    this->check_mailboxes_();
     return this->send_mailbox_(transfer.data(), length);
+  }
 
   std::array<uint8_t, 8> fifo;
   if (!this->read_registers_(REG_TX_FIFO_STA, fifo.data(), fifo.size()))
@@ -340,33 +357,152 @@ canbus::Error MCP251XFD::send_message(canbus::CanFrame *frame) {
   return canbus::ERROR_OK;
 }
 
-canbus::Error MCP251XFD::send_mailbox_(uint8_t *transfer, size_t length) {
-  // A depth-1 mailbox always holds its frame at its own slot, and the lowest free
-  // mailbox is filled first, which is also the highest-priority one.
-  for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
-    uint8_t status;
-    if (!this->read_registers_(fifo_sta_address(fifo), &status, 1))
-      return canbus::ERROR_FAILTX;
-    if ((status & FIFO_NOT_FULL_NOT_EMPTY) == 0)
-      continue;
-    this->write_transfer_(static_cast<uint16_t>(RAM_START + (fifo - FIRST_TX_FIFO) * this->message_size_()), transfer,
-                          length);
-    this->write_byte_(fifo_con_address(fifo) + 1, FIFO_INCREMENT | FIFO_TX_REQUEST);
-    return canbus::ERROR_OK;
+int MCP251XFD::first_set_mailbox_(uint8_t mask) const {
+  for (uint8_t index = 0; index < TX_FIFO_DEPTH; index++) {
+    if ((mask & static_cast<uint8_t>(1U << index)) != 0)
+      return static_cast<int>(FIRST_TX_FIFO + index);
   }
-  return canbus::ERROR_ALLTXBUSY;
+  return 0;
+}
+
+int MCP251XFD::lowest_free_mailbox_() const {
+  const uint8_t used = static_cast<uint8_t>(this->tx_pending_ | this->tx_active_);
+  for (uint8_t index = 0; index < TX_FIFO_DEPTH; index++) {
+    if ((used & static_cast<uint8_t>(1U << index)) == 0)
+      return static_cast<int>(FIRST_TX_FIFO + index);
+  }
+  return 0;
+}
+
+void MCP251XFD::set_mailbox_interrupts_(uint8_t fifo, bool enable) {
+  if (this->interrupt_pin_ == nullptr)
+    return;
+  // Byte 0 carries only enables here (TXEN, TFNRFNIE, TXATIE); UINC/TXREQ/FRESET live in
+  // byte 1. TFNIF is a level, set whenever the FIFO is not full, so these enables are armed
+  // only for the active mailbox: pending and free mailboxes must not hold INT low.
+  this->write_byte_(fifo_con_address(fifo),
+                    FIFO_TX_ENABLE | (enable ? (FIFO_TX_NOT_FULL_ENABLE | FIFO_TX_ATTEMPT_ENABLE) : 0));
+}
+
+void MCP251XFD::release_mailbox_(uint8_t fifo) {
+  if (fifo == 0)
+    return;
+  const uint8_t bit = static_cast<uint8_t>(1U << (fifo - FIRST_TX_FIFO));
+  this->tx_pending_ = static_cast<uint8_t>(this->tx_pending_ & ~bit);
+  // TXREQ only: UINC already incremented the mailbox when the frame was loaded, and setting
+  // it again would advance the head/tail of a depth-1 mailbox.
+  this->write_byte_(fifo_con_address(fifo) + 1, FIFO_TX_REQUEST);
+  this->tx_active_ = static_cast<uint8_t>(this->tx_active_ | bit);
+  this->set_mailbox_interrupts_(fifo, true);
+}
+
+void MCP251XFD::drop_mailbox_(uint8_t fifo) {
+  const uint8_t bit = static_cast<uint8_t>(1U << (fifo - FIRST_TX_FIFO));
+  this->tx_pending_ = static_cast<uint8_t>(this->tx_pending_ & ~bit);
+  this->tx_active_ = static_cast<uint8_t>(this->tx_active_ & ~bit);
+  this->set_mailbox_interrupts_(fifo, false);
+  if (this->tx_active_ == 0)
+    if (const int next = this->first_set_mailbox_(this->tx_pending_); next != 0)
+      this->release_mailbox_(static_cast<uint8_t>(next));
+}
+
+bool MCP251XFD::reset_mailbox_(uint8_t fifo) {
+  // TXREQ is already clear after exhaustion; writing FRESET alone also leaves it
+  // and UINC clear, and drops only this mailbox's frame.
+  this->write_byte_(fifo_con_address(fifo) + 1, FIFO_RESET);
+  if (!this->wait_for_register_(fifo_con_address(fifo) + 1, FIFO_RESET, 0))
+    return false;  // Leave TXATIF set so the next poll retries.
+  this->write_byte_(fifo_sta_address(fifo), static_cast<uint8_t>(~FIFO_TXATIF));
+  return true;
+}
+
+void MCP251XFD::loop() {
+  // Release the next mailbox as soon as the previous one completes or exhausts its
+  // attempts, without waiting for the 100 ms event poll. Only the INT level is checked
+  // here; the SPI read happens in advance_mailboxes_(), and only while INT is asserted.
+  // The pin does not wake the loop, so a queued frame can wait up to one main-loop tick
+  // (16 ms) after the bus frees, plus the parent loop's work; without a pin the fallback
+  // is the 100 ms event poll. Releasing several mailboxes at once would close most of
+  // that gap: TXPRI already encodes send order, so the hardware would transmit them in
+  // order. That multi-active burst is a possible later optimisation, not needed yet.
+  this->check_mailboxes_();
+  canbus::Canbus::loop();
+  this->check_mailboxes_();
+}
+
+void MCP251XFD::check_mailboxes_() {
+  if (!this->mailboxes_() || (this->tx_pending_ == 0 && this->tx_active_ == 0))
+    return;
+  // Promoting a pending frame needs no SPI read, so do it even while INT is inactive.
+  if (this->tx_active_ == 0) {
+    this->advance_mailboxes_();
+    return;
+  }
+  // INT is active low and shared with the RX path. Without a pin there is no gate, and
+  // polling SPI every loop would cost a transfer per tick, so get_events() advances
+  // instead at its 100 ms cadence.
+  if (this->interrupt_pin_ == nullptr || this->interrupt_pin_->digital_read())
+    return;
+  this->advance_mailboxes_();
+}
+
+void MCP251XFD::advance_mailboxes_() {
+  if (this->tx_active_ == 0) {
+    // Nothing released, e.g. a release was lost; promote the oldest loaded frame.
+    if (const int fifo = this->first_set_mailbox_(this->tx_pending_); fifo != 0)
+      this->release_mailbox_(static_cast<uint8_t>(fifo));
+    return;
+  }
+  // One frame is released at a time, so only the lowest active mailbox can be in flight.
+  const uint8_t fifo = static_cast<uint8_t>(this->first_set_mailbox_(this->tx_active_));
+  uint8_t status;
+  if (!this->read_registers_(fifo_sta_address(fifo), &status, 1))
+    return;  // State untouched; the next check retries.
+  if ((status & FIFO_TXATIF) != 0) {
+    if (this->reset_mailbox_(fifo))
+      this->drop_mailbox_(fifo);
+    return;
+  }
+  if ((status & FIFO_NOT_FULL_NOT_EMPTY) != 0) {
+    // The frame was transmitted: a depth-1 mailbox is not full again. (Also covers a
+    // lost UINC write, which left the mailbox empty.)
+    this->drop_mailbox_(fifo);
+  }
+}
+
+canbus::Error MCP251XFD::send_mailbox_(uint8_t *transfer, size_t length) {
+  // A depth-1 mailbox always holds its frame at its own slot. Allocation is by mask, not
+  // by scanning CiFIFOSTA: a freed low mailbox must not take a later frame ahead of frames
+  // already loaded in higher mailboxes. The oldest frame is released at once; later frames
+  // are loaded UINC-only and released one at a time by check_mailboxes_(), preserving
+  // send order.
+  const int fifo = this->lowest_free_mailbox_();
+  if (fifo == 0)
+    return canbus::ERROR_ALLTXBUSY;
+  this->write_transfer_(static_cast<uint16_t>(RAM_START + (fifo - FIRST_TX_FIFO) * this->message_size_()), transfer,
+                        length);
+  const uint8_t bit = static_cast<uint8_t>(1U << (fifo - FIRST_TX_FIFO));
+  if (this->tx_active_ == 0 && this->tx_pending_ == 0) {
+    this->write_byte_(fifo_con_address(static_cast<uint8_t>(fifo)) + 1, FIFO_INCREMENT | FIFO_TX_REQUEST);
+    this->tx_active_ = static_cast<uint8_t>(this->tx_active_ | bit);
+    this->set_mailbox_interrupts_(static_cast<uint8_t>(fifo), true);
+  } else {
+    this->write_byte_(fifo_con_address(static_cast<uint8_t>(fifo)) + 1, FIFO_INCREMENT);
+    this->tx_pending_ = static_cast<uint8_t>(this->tx_pending_ | bit);
+  }
+  return canbus::ERROR_OK;
 }
 
 void MCP251XFD::recover_mailboxes_() {
+  // Safety net for get_events(): the active mailbox is normally recovered by
+  // check_mailboxes_() first, but scan every mailbox so a TXATIF the masks missed is
+  // still reset.
   for (uint8_t fifo = FIRST_TX_FIFO; fifo < FIRST_TX_FIFO + TX_FIFO_DEPTH; fifo++) {
     uint8_t status;
     if (!this->read_registers_(fifo_sta_address(fifo), &status, 1) || !(status & FIFO_TXATIF))
       continue;
-    // TXREQ is already clear after exhaustion; writing FRESET alone also leaves it
-    // and UINC clear, and drops only this mailbox's frame.
-    this->write_byte_(fifo_con_address(fifo) + 1, FIFO_RESET);
-    if (this->wait_for_register_(fifo_con_address(fifo) + 1, FIFO_RESET, 0))
-      this->write_byte_(fifo_sta_address(fifo), static_cast<uint8_t>(~FIFO_TXATIF));
+    if (this->reset_mailbox_(fifo))
+      this->drop_mailbox_(fifo);
     // On a failed wait, leave TXATIF set so the next poll retries.
   }
 }
@@ -487,6 +623,11 @@ canbus::CanEventFlags MCP251XFD::get_events() {
   }
   if (controller_flags & (INT_CAN_ERROR | INT_INVALID_MESSAGE))
     this->bus_error_count_++;
+
+  if (this->mailboxes_() && this->interrupt_pin_ == nullptr) {
+    // No INT gate: fall back to the event poll's cadence for both completion and exhaustion.
+    this->advance_mailboxes_();
+  }
 
   if (controller_flags & INT_TXATIF) {
     if (this->mailboxes_()) {

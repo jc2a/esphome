@@ -22,7 +22,9 @@ class MCP251XFD : public canbus::Canbus,
         retransmission_attempts_(retransmission_attempts) {}
 
   void dump_config() override;
-  // Read as an RX-pending level to skip the FIFO status read when idle; it does not wake the loop.
+  void loop() override;
+  // Shared INT pin, active low: RX-not-empty, and in mailbox mode the active mailbox's
+  // not-full / attempts-exhausted. Polled as a level; it does not wake the loop.
   void set_interrupt_pin(InternalGPIOPin *pin) { this->interrupt_pin_ = pin; }
   canbus::CanStatus get_status() override;
 
@@ -41,6 +43,10 @@ class MCP251XFD : public canbus::Canbus,
   CanMode mcp_mode_;
   RetransmissionAttempts retransmission_attempts_;
   uint8_t last_error_flags_{0};
+  // Mailbox mode only: bit (fifo - FIRST_TX_FIFO) set for a frame loaded UINC-only (pending)
+  // or released with TXREQ (active). At most one mailbox is active at a time.
+  uint8_t tx_pending_{0};
+  uint8_t tx_active_{0};
   bool comm_fault_active_{false};
   bool mode_fault_active_{false};
 
@@ -67,13 +73,25 @@ class MCP251XFD : public canbus::Canbus,
   bool validate_fifo_address_(uint32_t offset, uint32_t start, uint32_t depth, uint16_t &address);
   // Bounded retransmissions use one mailbox per frame, so a stalled frame can be
   // FRESET without discarding the other queued frames; unlimited keeps one FIFO,
-  // where a stalled head would block the frames behind it.
+  // where a stalled head would block the frames behind it. Mailboxes are gated:
+  // only the oldest loaded frame gets TXREQ, so frames transmit in send order
+  // without storing them in software.
   bool mailboxes_() const {
     return this->retransmission_attempts_ != RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_UNLIMITED;
   }
   uint8_t rx_fifo_() const { return this->mailboxes_() ? FIRST_TX_FIFO + TX_FIFO_DEPTH : FIRST_RX_FIFO; }
   canbus::Error send_mailbox_(uint8_t *transfer, size_t length);
+  // INT-gated: does no SPI work while INT is inactive (or there is no pin).
+  void check_mailboxes_();
+  // Unconditional: checks the active mailbox and releases the next pending one.
+  void advance_mailboxes_();
+  void release_mailbox_(uint8_t fifo);
+  void drop_mailbox_(uint8_t fifo);
+  void set_mailbox_interrupts_(uint8_t fifo, bool enable);
+  bool reset_mailbox_(uint8_t fifo);
   void recover_mailboxes_();
+  int first_set_mailbox_(uint8_t mask) const;
+  int lowest_free_mailbox_() const;
   bool classic_() const {
 #ifndef USE_CANBUS_FD
     // Only CLASSIC buses leave CAN FD off

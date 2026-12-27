@@ -19,6 +19,16 @@ enum class CanMode : uint8_t {
   CAN_MODE_CLASSIC = 6,
 };
 
+// CiFIFOCONm TXAT[1:0] values, using the datasheet's mode names. DISABLED (0) is "disable
+// retransmission attempts": the frame is tried once and TXATIF is set if it fails. THREE_ATTEMPTS
+// (1) allows three transmission attempts, UNLIMITED (2) retries until the frame is sent
+// (TXAT 11 is also unlimited).
+enum class RetransmissionAttempts : uint8_t {
+  RETRANSMISSION_ATTEMPTS_DISABLED = 0,
+  RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS = 1,
+  RETRANSMISSION_ATTEMPTS_UNLIMITED = 2,
+};
+
 static constexpr uint8_t INSTRUCTION_RESET = 0x00;
 static constexpr uint8_t INSTRUCTION_WRITE = 0x20;
 static constexpr uint8_t INSTRUCTION_READ_CRC = 0xB0;
@@ -55,9 +65,11 @@ static_assert((TX_FIFO_DEPTH + RX_FIFO_DEPTH) * MESSAGE_SIZE <= RAM_SIZE);
 static_assert((TX_FIFO_DEPTH + CLASSIC_RX_FIFO_DEPTH) * CLASSIC_MESSAGE_SIZE <= RAM_SIZE);
 
 static constexpr uint32_t CON_ISO_CRC_ENABLE = 1UL << 5;
+static constexpr uint32_t CON_RTXAT_ENABLE = 1UL << 16;  // Honour CiFIFOCONm TXAT; without it TXAT is ignored.
 static constexpr uint8_t CON_MODE_MASK = 0x07;
 static constexpr uint8_t CON_MODE_SHIFT = 5;
 static constexpr uint8_t INT_SYSTEM_ERROR = 1U << 4;     // SERRIF in byte 1 of INT.
+static constexpr uint8_t INT_TXATIF = 1U << 2;           // TXATIF in byte 1 of INT.
 static constexpr uint8_t INT_MODE_CHANGE = 1U << 3;      // MODIF in byte 0 of INT.
 static constexpr uint8_t INT_CAN_ERROR = 1U << 5;        // CERRIF in byte 1 of INT.
 static constexpr uint8_t INT_INVALID_MESSAGE = 1U << 7;  // IVMIF in byte 1 of INT.
@@ -70,6 +82,8 @@ static constexpr uint8_t FIFO_RX_NOT_EMPTY_ENABLE = 1U << 0;
 static constexpr uint8_t FIFO_RX_OVERFLOW_ENABLE = 1U << 3;
 static constexpr uint8_t FIFO_NOT_FULL_NOT_EMPTY = 1U << 0;
 static constexpr uint8_t FIFO_RX_OVERFLOW = 1U << 3;
+static constexpr uint8_t FIFO_TXATIF = 1U << 4;     // Byte 0 of FIFOSTA.
+static constexpr uint8_t FIFO_TXAT_SHIFT = 21;      // TXAT[1:0] in FIFOCON.
 static constexpr uint8_t FIFO_INCREMENT = 1U << 0;  // Byte 1 of FIFOCON.
 static constexpr uint8_t FIFO_TX_REQUEST = 1U << 1;
 static constexpr uint8_t FIFO_RESET = 1U << 2;

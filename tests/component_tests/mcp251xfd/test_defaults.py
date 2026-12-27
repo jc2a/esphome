@@ -35,3 +35,40 @@ def test_nominal_rate_rejects_data_rates() -> None:
     """The CAN FD data phase rates are only accepted as data_bit_rate."""
     with pytest.raises(cv.Invalid, match="bit_rate"):
         mcp251xfd.CONFIG_SCHEMA({"can_id": 1, "cs_pin": 21, "bit_rate": "2000KBPS"})
+
+
+@pytest.mark.parametrize("mode", [None, "NORMAL", "CLASSIC"])
+def test_retransmission_attempts_default_unlimited(mode: str | None) -> None:
+    """Retransmission attempts default to UNLIMITED in FD and classic modes."""
+    options: dict[str, str | int] = {"can_id": 1, "cs_pin": 21}
+    if mode is not None:
+        options["mode"] = mode
+    assert mcp251xfd.CONFIG_SCHEMA(options)["retransmission_attempts"] == "UNLIMITED"
+
+
+@pytest.mark.parametrize(
+    ("value", "enum_value"),
+    [
+        ("UNLIMITED", "RETRANSMISSION_ATTEMPTS_UNLIMITED"),
+        ("DISABLED", "RETRANSMISSION_ATTEMPTS_DISABLED"),
+        ("THREE_ATTEMPTS", "RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS"),
+    ],
+)
+def test_retransmission_attempts_values(value: str, enum_value: str) -> None:
+    """Each accepted value maps to its CiFIFOCONm TXAT enumerator, case-insensitively."""
+    for spelling in (value, value.lower()):
+        config = mcp251xfd.CONFIG_SCHEMA(
+            {"can_id": 1, "cs_pin": 21, "retransmission_attempts": spelling}
+        )
+        assert config["retransmission_attempts"] == spelling.upper()
+        assert str(config["retransmission_attempts"].enum_value) == (
+            f"mcp251xfd::RetransmissionAttempts::{enum_value}"
+        )
+
+
+def test_retransmission_attempts_rejects_unknown_value() -> None:
+    """Only the TXAT encodings are accepted."""
+    with pytest.raises(cv.Invalid, match="retransmission_attempts"):
+        mcp251xfd.CONFIG_SCHEMA(
+            {"can_id": 1, "cs_pin": 21, "retransmission_attempts": "FIVE_ATTEMPTS"}
+        )

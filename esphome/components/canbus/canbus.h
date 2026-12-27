@@ -175,6 +175,7 @@ enum CanEventFlags : uint8_t {
   CAN_EVENT_ACTIVE = 1 << 1,
   CAN_EVENT_BUS_OFF = 1 << 2,
   CAN_EVENT_RX_QUEUE_FULL = 1 << 3,
+  CAN_EVENT_TX_ATTEMPTS_EXHAUSTED = 1 << 4,
 };
 
 static constexpr uint32_t CAN_STATUS_UNSET = UINT32_MAX;

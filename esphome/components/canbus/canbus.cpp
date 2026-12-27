@@ -204,6 +204,9 @@ void Canbus::log_events_(CanEventFlags events, uint32_t now) {
       if (this->events_to_log_ & CanEventFlags::CAN_EVENT_RX_QUEUE_FULL) {
         ESP_LOGD(TAG, "receive buffer overrun");
       }
+      if (this->events_to_log_ & CanEventFlags::CAN_EVENT_TX_ATTEMPTS_EXHAUSTED) {
+        ESP_LOGW(TAG, "transmit attempts exhausted");
+      }
       this->events_to_log_ = 0;
     }
   }

@@ -12,11 +12,13 @@ DEPENDENCIES = ["spi"]
 
 CONF_CLOCK = "clock"
 CONF_DATA_BIT_RATE = "data_bit_rate"
+CONF_RETRANSMISSION_ATTEMPTS = "retransmission_attempts"
 
 mcp251xfd_ns = cg.esphome_ns.namespace("mcp251xfd")
 mcp251xfd = mcp251xfd_ns.class_("MCP251XFD", CanbusComponent, spi.SPIDevice)
 CanClock = mcp251xfd_ns.enum("CanClock", is_class=True)
 CanMode = mcp251xfd_ns.enum("CanMode", is_class=True)
+RetransmissionAttempts = mcp251xfd_ns.enum("RetransmissionAttempts", is_class=True)
 
 # The 4 MHz oscillator uses the PLL to produce a 40 MHz system clock.
 SYSTEM_CLOCK = {"4MHZ": 40_000_000, "20MHZ": 20_000_000, "40MHZ": 40_000_000}
@@ -27,6 +29,12 @@ TDC_RESET = 0x00021000
 
 MCP_MODE = CanMode.options(
     "NORMAL", "CLASSIC", "LOOPBACK", "LISTENONLY", prefix="CAN_MODE_"
+)
+
+# Retransmission attempts configuration, using the datasheet's mode names. The C++ enum holds
+# the CiFIFOCONm TXAT values.
+RETRANSMISSION_ATTEMPTS = RetransmissionAttempts.options(
+    "UNLIMITED", "DISABLED", "THREE_ATTEMPTS", prefix="RETRANSMISSION_ATTEMPTS_"
 )
 
 
@@ -135,6 +143,9 @@ _DEVICE_SCHEMA = cv.Schema(
             canbus.CAN_SPEEDS, upper=True
         ),
         cv.Optional(CONF_INTERRUPT_PIN): pins.internal_gpio_input_pin_schema,
+        cv.Optional(CONF_RETRANSMISSION_ATTEMPTS, default="UNLIMITED"): cv.enum(
+            RETRANSMISSION_ATTEMPTS, upper=True
+        ),
     }
 ).extend(spi.spi_device_schema(True))
 
@@ -183,6 +194,7 @@ async def to_code(config: ConfigType) -> None:
         HexInt(nominal),
         HexInt(data),
         HexInt(tdc),
+        config[CONF_RETRANSMISSION_ATTEMPTS],
     )
     await canbus.register_canbus(var, config, reports_status=True)
     await spi.register_spi_device(var, config)

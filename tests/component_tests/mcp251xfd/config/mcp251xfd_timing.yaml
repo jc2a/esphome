@@ -13,8 +13,10 @@ canbus:
     can_id: 1
     cs_pin: 21
     data_bit_rate: 8000kbps
+    retransmission_attempts: THREE_ATTEMPTS
   - platform: mcp251xfd
     id: classic_bus
     can_id: 2
     cs_pin: 22
     mode: CLASSIC
+    retransmission_attempts: DISABLED

@@ -13,12 +13,13 @@ class MCP251XFD : public canbus::Canbus,
                                         spi::DATA_RATE_8MHZ> {
  public:
   MCP251XFD(CanClock clock, CanMode mode, uint32_t nominal_bit_timing, uint32_t data_bit_timing,
-            uint32_t transmitter_delay_compensation)
+            uint32_t transmitter_delay_compensation, RetransmissionAttempts retransmission_attempts)
       : nominal_bit_timing_(nominal_bit_timing),
         data_bit_timing_(data_bit_timing),
         transmitter_delay_compensation_(transmitter_delay_compensation),
         mcp_clock_(clock),
-        mcp_mode_(mode) {}
+        mcp_mode_(mode),
+        retransmission_attempts_(retransmission_attempts) {}
 
   void dump_config() override;
   // Read as an RX-pending level to skip the FIFO status read when idle; it does not wake the loop.
@@ -38,6 +39,7 @@ class MCP251XFD : public canbus::Canbus,
   uint32_t bus_error_count_{0};
   CanClock mcp_clock_;
   CanMode mcp_mode_;
+  RetransmissionAttempts retransmission_attempts_;
   uint8_t last_error_flags_{0};
   bool comm_fault_active_{false};
   bool mode_fault_active_{false};

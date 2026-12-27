@@ -66,6 +66,8 @@ class RegisterDelegate : public spi::SPIDelegate {
     if (address == REG_INT && data_length >= 2) {
       if (this->registers[REG_RX_FIFO_STA] & FIFO_RX_OVERFLOW)
         data[4] |= INT_RX_OVERFLOW;
+      if (this->registers[REG_TX_FIFO_STA] & FIFO_TXATIF)
+        data[4] |= INT_TXATIF;
     }
     crc = spi_crc(data + 3, data_length, crc);
     if (address == this->corrupt_address && this->corrupt_reads > 0) {
@@ -89,7 +91,7 @@ class RegisterDelegate : public spi::SPIDelegate {
     this->writes.push_back({address, {data + 2, data + length}});
     for (size_t i = 2; i < length; i++) {
       const uint16_t reg = address + i - 2;
-      if (reg == REG_INT || reg == REG_INT + 1 || reg == REG_RX_FIFO_STA) {
+      if (reg == REG_INT || reg == REG_INT + 1 || reg == REG_RX_FIFO_STA || reg == REG_TX_FIFO_STA) {
         this->registers[reg] &= data[i];
       } else {
         this->registers[reg] = data[i];
@@ -121,7 +123,9 @@ class RegisterDelegate : public spi::SPIDelegate {
     if (mode == CanMode::CAN_MODE_CONFIGURATION || current == CanMode::CAN_MODE_CONFIGURATION ||
         (current == CanMode::CAN_MODE_LISTENONLY && normal(mode)) ||
         (mode == CanMode::CAN_MODE_LISTENONLY && normal(current)))
-      this->registers[REG_CON + 2] = static_cast<uint8_t>(mode) << CON_MODE_SHIFT;
+      // Only OPMOD (bits 5-7) changes; the low bits, such as RTXAT, keep their values.
+      this->registers[REG_CON + 2] =
+          static_cast<uint8_t>((this->registers[REG_CON + 2] & 0x1F) | (static_cast<uint8_t>(mode) << CON_MODE_SHIFT));
   }
   // Like a chip reset: datasheet reset values, Configuration mode, PLL off, oscillator running.
   void reset() {
@@ -155,9 +159,10 @@ static constexpr uint32_t TEST_NOMINAL_BIT_TIMING = 0x003E0F0F;
 
 class TestMCP251XFD : public MCP251XFD {
  public:
-  explicit TestMCP251XFD(RegisterDelegate *delegate, CanMode mode = CanMode::CAN_MODE_NORMAL,
-                         CanClock clock = CanClock::CAN_CLOCK_40MHZ)
-      : MCP251XFD(clock, mode, TEST_NOMINAL_BIT_TIMING, 0, 0) {
+  explicit TestMCP251XFD(
+      RegisterDelegate *delegate, CanMode mode = CanMode::CAN_MODE_NORMAL, CanClock clock = CanClock::CAN_CLOCK_40MHZ,
+      RetransmissionAttempts retransmission_attempts = RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_UNLIMITED)
+      : MCP251XFD(clock, mode, TEST_NOMINAL_BIT_TIMING, 0, 0, retransmission_attempts) {
     this->delegate_ = delegate;
     delegate->data_rate = this->data_rate_;
   }

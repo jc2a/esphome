@@ -18,6 +18,8 @@ ESPHOME_LOG_TAG(TAG, "mcp251xfd");
 // Indexed by CanMode, which is the CON REQOP/OPMOD value.
 PROGMEM_STRING_TABLE(CanModeStrings, "NORMAL", "SLEEP", "LOOPBACK", "LISTENONLY", "CONFIGURATION", "EXTERNAL LOOPBACK",
                      "CLASSIC", "UNKNOWN");
+// Indexed by RetransmissionAttempts (the CiFIFOCONm TXAT value).
+PROGMEM_STRING_TABLE(RetransmissionAttemptsStrings, "DISABLED", "THREE_ATTEMPTS", "UNLIMITED");
 
 bool MCP251XFD::setup_internal() {
   this->spi_setup();
@@ -44,10 +46,10 @@ bool MCP251XFD::configure_() {
     return false;
 
   // Leave TEF, TXQ, automatic RTR responses and timestamps disabled. ESI follows the controller's error state.
-  // Leave RTXAT clear for unlimited retransmissions, as in the MCP2515 driver.
+  // RTXAT is set so CiFIFOCONm.TXAT is honoured; UNLIMITED (TXAT=2) keeps the previous behaviour.
   std::array<uint8_t, MAX_REGISTER_WRITE_SIZE> config_data;
-  uint8_t *out =
-      put_le32(config_data.data(), (static_cast<uint32_t>(CanMode::CAN_MODE_CONFIGURATION) << 24) | CON_ISO_CRC_ENABLE);
+  uint8_t *out = put_le32(config_data.data(), (static_cast<uint32_t>(CanMode::CAN_MODE_CONFIGURATION) << 24) |
+                                                  CON_ISO_CRC_ENABLE | CON_RTXAT_ENABLE);
   out = put_le32(out, this->nominal_bit_timing_);
   out = put_le32(out, this->data_bit_timing_);
   put_le32(out, this->transmitter_delay_compensation_);
@@ -63,7 +65,12 @@ bool MCP251XFD::configure_() {
 
   // Enable the local overflow summary for polling; only RX-not-empty is enabled on the INT pin.
   const uint32_t payload_size = this->classic_() ? FIFO_PAYLOAD_8 : FIFO_PAYLOAD_64;
-  this->write_register_(REG_TX_FIFO_CON, payload_size | ((TX_FIFO_DEPTH - 1) << 24) | FIFO_TX_ENABLE);
+
+  // The TX FIFO's TXAT[1:0] limits retransmissions; its value already fits the field.
+  this->write_register_(REG_TX_FIFO_CON,
+                        payload_size | ((TX_FIFO_DEPTH - 1) << 24) | FIFO_TX_ENABLE |
+                            (static_cast<uint32_t>(this->retransmission_attempts_) << FIFO_TXAT_SHIFT));
+
   this->write_register_(REG_RX_FIFO_CON, payload_size | ((this->rx_fifo_depth_() - 1) << 24) | FIFO_RX_OVERFLOW_ENABLE |
                                              (this->interrupt_pin_ != nullptr ? FIFO_RX_NOT_EMPTY_ENABLE : 0));
 
@@ -96,9 +103,11 @@ void MCP251XFD::dump_config() {
                 "  Mode: %s\n"
                 "  Nominal Bit Timing: 0x%08" PRIX32 "\n"
                 "  Data Bit Timing: 0x%08" PRIX32 "\n"
-                "  Transmitter Delay Compensation: 0x%08" PRIX32,
+                "  Transmitter Delay Compensation: 0x%08" PRIX32 "\n"
+                "  Retransmission Attempts: %s",
                 static_cast<uint8_t>(this->mcp_clock_), LOG_STR_ARG(CanModeStrings::get_log_str(this->mcp_mode_)),
-                this->nominal_bit_timing_, this->data_bit_timing_, this->transmitter_delay_compensation_);
+                this->nominal_bit_timing_, this->data_bit_timing_, this->transmitter_delay_compensation_,
+                LOG_STR_ARG(RetransmissionAttemptsStrings::get_log_str(this->retransmission_attempts_)));
   LOG_PIN("  CS Pin: ", this->cs_);
   LOG_PIN("  Interrupt Pin: ", this->interrupt_pin_);
 }
@@ -408,7 +417,7 @@ canbus::CanEventFlags MCP251XFD::get_events() {
   }
   // Only the handled flags, so a stray latched one cannot force a TREC read on every poll
   const uint8_t controller_flags =
-      interrupt_flags[1] & (INT_SYSTEM_ERROR | INT_CAN_ERROR | INT_INVALID_MESSAGE | INT_RX_OVERFLOW);
+      interrupt_flags[1] & (INT_SYSTEM_ERROR | INT_CAN_ERROR | INT_INVALID_MESSAGE | INT_RX_OVERFLOW | INT_TXATIF);
   // Keep polling TREC through error recovery.
   const bool trec_needed = controller_flags != 0 || this->last_error_flags_ != 0 || (this->last_trec_ >> 16) != 0;
   const bool trec_read = trec_needed && this->read_register_(REG_TREC, this->last_trec_);
@@ -432,6 +441,13 @@ canbus::CanEventFlags MCP251XFD::get_events() {
   }
   if (controller_flags & (INT_CAN_ERROR | INT_INVALID_MESSAGE))
     this->bus_error_count_++;
+
+  if (controller_flags & INT_TXATIF) {
+    uint8_t fifo_status;
+    if (this->read_registers_(REG_TX_FIFO_STA, &fifo_status, 1) && (fifo_status & FIFO_TXATIF))
+      this->write_byte_(REG_TX_FIFO_STA, static_cast<uint8_t>(~FIFO_TXATIF));
+    events |= canbus::CAN_EVENT_TX_ATTEMPTS_EXHAUSTED;
+  }
 
   uint8_t direct_flags = controller_flags & (INT_SYSTEM_ERROR | INT_CAN_ERROR | INT_INVALID_MESSAGE);
   // Leave CERRIF pending when its error-state read failed, so the next poll retries it.

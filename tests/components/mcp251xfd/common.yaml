@@ -6,6 +6,7 @@ canbus:
     can_id: 0x123
     bit_rate: 1000KBPS
     data_bit_rate: 8000KBPS
+    retransmission_attempts: THREE_ATTEMPTS
     on_frame:
       - can_id: 0x123
         then:

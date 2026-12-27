@@ -141,14 +141,17 @@ def test_codegen(
     main_cpp = generate_main(component_config_path("mcp251xfd_timing.yaml"))
     assert (
         "mcp251xfd::MCP251XFD(mcp251xfd::CanClock::CAN_CLOCK_40MHZ, "
-        "mcp251xfd::CanMode::CAN_MODE_NORMAL, 0x3E0F0F, 0x20000, 0x20400)"
+        "mcp251xfd::CanMode::CAN_MODE_NORMAL, 0x3E0F0F, 0x20000, 0x20400, "
+        "mcp251xfd::RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_THREE_ATTEMPTS)"
     ) in main_cpp
     assert "fd_bus->set_default_fd(true);" in main_cpp
     assert "fd_bus->set_default_bit_rate_switch(true);" not in main_cpp
     assert "fd_bus->set_supports_fd(true);" in main_cpp
+    # DISABLED (TXAT=00) is the datasheet's "disable retransmission attempts".
     assert (
         "mcp251xfd::MCP251XFD(mcp251xfd::CanClock::CAN_CLOCK_40MHZ, "
-        "mcp251xfd::CanMode::CAN_MODE_CLASSIC, 0x3E0F0F, 0xE0303, 0x21000)"
+        "mcp251xfd::CanMode::CAN_MODE_CLASSIC, 0x3E0F0F, 0xE0303, 0x21000, "
+        "mcp251xfd::RetransmissionAttempts::RETRANSMISSION_ATTEMPTS_DISABLED)"
     ) in main_cpp
     # Only the FD bus claims CAN FD support; the CLASSIC bus keeps the classic defaults.
     assert "classic_bus->set_supports_fd(" not in main_cpp
